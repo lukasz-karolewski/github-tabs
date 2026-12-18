@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!!dist", "!.agents"]
+    "includes": ["**", "!!dist", "!!.agents", "!!.claude/skills"]
   },
   "formatter": {
     "enabled": true,
