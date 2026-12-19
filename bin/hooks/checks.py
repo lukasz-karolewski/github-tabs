@@ -1,16 +1,16 @@
-"""Shared, offline file checks for Git, Claude Code and Codex (Python 3.10+)."""
+"""Local Git and CI checks (Python 3.10+)."""
 
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess as sp
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 os.chdir(ROOT)
-MONO = (ROOT / "web/package.json").is_file()
 JS = {
     ".js",
     ".jsx",
@@ -77,14 +77,30 @@ def eligible(p):
     )
 
 
+def node_env():
+    # Desktop hooks may run without the shell startup files that load NVM.
+    if shutil.which("node"):
+        return None
+    nvm = Path(os.environ.get("NVM_DIR") or Path.home() / ".nvm") / "nvm.sh"
+    if nvm.is_file():
+        node = sp.check_output(
+            ["bash", "-c", 'source "$1" --no-use && nvm which default', "bash", str(nvm)],
+            text=True,
+        ).strip()
+        path = os.environ.get("PATH", os.defpath)
+        return {**os.environ, "PATH": f"{Path(node).parent}{os.pathsep}{path}"}
+    raise SystemExit("Node.js is missing from the hook PATH. Install Node or configure NVM.")
+
+
 def run(cmd, cwd):
     if not Path(cmd[0]).is_file() and "/" in str(cmd[0]):
         raise SystemExit(f"Missing {cmd[0]}. Run bin/hooks/setup-worktree.sh first.")
-    sp.run(cmd, cwd=cwd, check=True)
+    env = node_env() if Path(cmd[0]).name in ("node", "biome") else None
+    sp.run(cmd, cwd=cwd, check=True, env=env)
 
 
 def check_files(files, base=ROOT, fix=False):
-    groups = {}
+    names = []
     for p in sorted(files):
         if (
             not eligible(p)
@@ -96,70 +112,25 @@ def check_files(files, base=ROOT, fix=False):
             run(["bash", "-n", "./" + str(p)], base)
         elif p.suffix == ".py":
             compile((base / p).read_bytes(), str(p), "exec")
-            if MONO and p.parts[0] in ("django", "ml", "lambda"):
-                pkg = Path(
-                    "lambda/statement_parser" if p.parts[0] == "lambda" else p.parts[0]
-                )
-                if p.is_relative_to(pkg):
-                    groups.setdefault(("ruff", pkg), []).append(
-                        "./" + str(p.relative_to(pkg))
-                    )
         elif p.suffix in JS:
-            pkg = (
-                Path(p.parts[0])
-                if MONO and p.parts[0] in ("web", "ws_server")
-                else Path(".")
-            )
-            if (base / pkg / "biome.json").exists():
-                groups.setdefault(("biome", pkg), []).append(
-                    "./" + str(p.relative_to(pkg))
-                )
+            if (base / "biome.json").exists():
+                names.append("./" + str(p))
             elif p.suffix in (".mjs", ".cjs"):
                 run(["node", "--check", "./" + str(p)], base)
             elif p.suffix == ".json":
                 json.loads((base / p).read_bytes())
-    for (tool, pkg), names in groups.items():
-        if tool == "biome":
-            binary = (
-                ROOT
-                / ("web" if MONO and pkg == Path(".") else pkg)
-                / "node_modules/.bin/biome"
-            )
-            run(
-                [
-                    binary,
-                    "check",
-                    "--no-errors-on-unmatched",
-                    *(["--write"] if fix else []),
-                    "--",
-                    *names,
-                ],
-                base / pkg,
-            )
-        else:
-            binary = ROOT / ("ml" if pkg == Path("ml") else "django") / ".venv/bin/ruff"
-            run(
-                [
-                    binary,
-                    "check",
-                    "--no-cache",
-                    *(["--fix"] if fix else []),
-                    "--",
-                    *names,
-                ],
-                base / pkg,
-            )
-            run(
-                [
-                    binary,
-                    "format",
-                    "--no-cache",
-                    *([] if fix else ["--check"]),
-                    "--",
-                    *names,
-                ],
-                base / pkg,
-            )
+    if names:
+        run(
+            [
+                ROOT / "node_modules/.bin/biome",
+                "check",
+                "--no-errors-on-unmatched",
+                *(["--write"] if fix else []),
+                "--",
+                *names,
+            ],
+            base,
+        )
 
 
 def staged(ci=False):
@@ -200,14 +171,11 @@ def staged(ci=False):
                 ".editorconfig",
                 "biome.json",
                 "biome.jsonc",
-                "pyproject.toml",
-                "ruff.toml",
-                ".ruff.toml",
                 "tsconfig.json",
                 "package.json",
             )
             or p.suffix == ".grit"
-            or str(p) in ("web/src/styles/main.css", "src/app/styles.css")
+            or str(p) == "src/app/styles.css"
         }
         for p in set(files) | configs:
             mode, oid = index[p]
@@ -252,7 +220,7 @@ def staged(ci=False):
 def push():
     head = git("rev-parse", "HEAD").strip()
     changes = set()
-    all_packages = False
+    unknown_base = False
     for line in sys.stdin.buffer:
         local, sha, remote, old = line.split()
         if not sha.strip(b"0") or not remote.startswith(b"refs/heads/"):
@@ -270,15 +238,15 @@ def push():
                 raise SystemExit(
                     "Deployment branch must fast-forward. Fetch and reconcile first."
                 )
-        # A new branch has no remote base. Check all packages in that case.
+        # A new branch has no remote base. Check the entire project.
         if (
             old.strip(b"0")
             and sp.call(["git", "cat-file", "-e", old], stderr=sp.DEVNULL) == 0
         ):
             changes.update(paths("diff", "--name-only", old, sha))
         else:
-            all_packages = True
-    if not changes and not all_packages:
+            unknown_base = True
+    if not changes and not unknown_base:
         return
 
     def verify_head():
@@ -299,46 +267,16 @@ def push():
             "Sensitive paths changed. Use bin/hooks/review.sh for an independent review.",
             file=sys.stderr,
         )
-    manifests = {
-        "package.json",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "pnpm-workspace.yaml",
-    }
-    if all_packages or any(p.name in manifests for p in changes):
-        for pkg in [Path("web"), Path("ws_server")] if MONO else [Path(".")]:
-            if not all_packages and not any(
-                p.parent == pkg and p.name in manifests for p in changes
-            ):
-                continue
-            if (pkg / "package-lock.json").exists():
-                run(
-                    [
-                        "npm",
-                        "ci",
-                        "--dry-run",
-                        "--ignore-scripts",
-                        "--no-audit",
-                        "--offline",
-                        "--no-fund",
-                    ],
-                    pkg,
-                )
-            else:
-                run(
-                    [
-                        "pnpm",
-                        "install",
-                        "--frozen-lockfile",
-                        "--lockfile-only",
-                        "--ignore-scripts",
-                        "--offline",
-                    ],
-                    pkg,
-                )
-    if all_packages or sum(len(os.fsencode(p)) + 1 for p in changes) > 60000:
+    env = node_env()
+    if unknown_base or changes.intersection({Path("package.json"), Path("package-lock.json")}):
+        sp.run(
+            ["npm", "ci", "--dry-run", "--ignore-scripts", "--no-audit", "--offline", "--no-fund"],
+            check=True,
+            env=env,
+        )
+    if unknown_base or sum(len(os.fsencode(p)) + 1 for p in changes) > 60000:
         changes.clear()
-    sp.run(["bin/hooks/check.sh", "--fast", *sorted(changes)], check=True)
+    sp.run(["bin/hooks/check.sh", "--fast", *sorted(changes)], check=True, env=env)
     verify_head()
 
 
